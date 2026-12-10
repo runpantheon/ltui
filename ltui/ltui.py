@@ -17,17 +17,23 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import webbrowser
+from collections.abc import Iterable
 from functools import partial
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
+from rich.cells import cell_len
+from rich.console import Group
 from rich.markup import escape
+from rich.table import Table
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult, SuspendNotSupported, SystemCommand
@@ -51,6 +57,10 @@ LINEAR_CODING_TOOLS = Path.home() / ".linear/coding-tools.json"
 # Mirrors Linear's "Prompt template" setting so ltui builds the same prompt.
 LINEAR_PROMPT_TEMPLATE = Path.home() / ".linear/prompt-template.txt"
 PLACEHOLDER = re.compile(r"\{\{([A-Za-z][\w.]*)\}\}")
+# terminal colour / cursor sequences, so a script's coloured stderr reads
+# as plain text in a toast
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+SCRIPT_OUTPUT_LINES = 3  # the tail of stdout / stderr worth putting in a toast
 STATE_FILE = Path.home() / ".local/state/ltui/state.json"
 CACHE_DIR = Path.home() / ".cache/ltui"
 AUTO_REFRESH_SECONDS = 180
@@ -491,8 +501,11 @@ DEFAULT_KEYBINDS = {
     "edit_description": (["e"], None),
     "filter": (["slash"], "filter"),
     "toggle_mine": (["m"], "mine"),
+    "clear_filters": (["C"], None),
     "toggle_group": (["v"], "group"),
     "toggle_sort": (["S"], None),
+    "toggle_hidden": (["h"], None),
+    "pick_hidden_states": (["H"], None),
     "pick_project": (["V"], None),
     "cycle_theme": (["t"], "theme"),
     "open_settings": (["comma"], None),
@@ -539,11 +552,23 @@ def merged_keybinds(user_keybinds: dict | None = None) -> dict[str, list[str]]:
     }
 
 
+def script_output_text(raw: bytes) -> str:
+    """The last few non-blank lines of a script's stdout or stderr, colour
+    codes stripped — what fits in a toast, and where a script's result or
+    error usually is."""
+    text = ANSI_ESCAPE.sub("", raw.decode("utf-8", "replace"))
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines[-SCRIPT_OUTPUT_LINES:])
+
+
 def load_scripts(config: dict | None = None) -> tuple[list[dict], list[str]]:
     """config.json "scripts" — extra custom scripts beyond `x`'s
     coding-tools.json one. Each entry is a coding-tools-style {path, args,
-    env} plus optional "key" (a key or list), "name" (palette title) and
-    "description" (palette subtitle + help overlay). Returns the usable
+    env} plus optional "key" (a key or list), "name" (palette title),
+    "description" (palette subtitle + help overlay), "message" (the toast
+    shown on launch, with the same {{...}} placeholders as args) and
+    "done_message" (the toast shown when it exits 0, which can also use
+    {{stdout}}). Returns the usable
     entries, normalised, and a warning per entry that had to be skipped."""
     if config is None:
         config = USER_CONFIG
@@ -562,12 +587,19 @@ def load_scripts(config: dict | None = None) -> tuple[list[dict], list[str]]:
             warnings.append(f'config.json: scripts[{i}] has an invalid "key" — palette only')
         name = entry.get("name")
         desc = entry.get("description")
+        messages = {}
+        for field in ("message", "done_message"):
+            value = entry.get(field)
+            if field in entry and not isinstance(value, str):
+                warnings.append(f'config.json: scripts[{i}] "{field}" must be a string — ignoring it')
+            messages[field] = value.strip() if isinstance(value, str) else ""
         scripts.append({
             **entry,
             "keys": keys,
             "name": name.strip() if isinstance(name, str) and name.strip()
             else Path(path).name,
             "description": desc.strip() if isinstance(desc, str) else "",
+            **messages,
         })
     return scripts, warnings
 
@@ -654,6 +686,7 @@ HELP_SECTIONS = [
         ("g / G", "jump to top / bottom"),
         ("enter", "open ticket detail (click works too)"),
         ("esc", "close panel · dismiss modal · clear filter"),
+        ("/ in a picker", "filter its list (esc clears, enter picks)"),
     ]),
     ("ticket", [
         (("new_ticket",), "new ticket in the current team"),
@@ -672,8 +705,11 @@ HELP_SECTIONS = [
     ("view", [
         (("filter",), "filter issues"),
         (("toggle_mine",), "toggle mine only"),
+        (("clear_filters",), "clear every filter (project, mine, text)"),
         (("toggle_group",), "group by status / project / initiative"),
         (("toggle_sort",), "sort by recent / priority"),
+        (("toggle_hidden",), "show / hide hidden statuses"),
+        (("pick_hidden_states",), "choose statuses to hide"),
         (("pick_project",), "filter to a single project"),
         (("cycle_theme",), "cycle theme"),
         (("open_settings",), "settings"),
@@ -681,7 +717,7 @@ HELP_SECTIONS = [
     ]),
     ("app", [
         (("help",), "this help"),
-        ("ctrl+n / ctrl+p", "next / previous inside the command palette"),
+        ("ctrl+n / ctrl+p", "next / previous in the command palette or a picker"),
         (("quit",), "quit"),
     ]),
 ]
@@ -723,8 +759,11 @@ CONFIG_TEMPLATE = """{
     "edit_description": "e",
     "filter": "slash",
     "toggle_mine": "m",
+    "clear_filters": "C",
     "toggle_group": "v",
     "toggle_sort": "S",
+    "toggle_hidden": "h",
+    "pick_hidden_states": "H",
     "pick_project": "V",
     "cycle_theme": "t",
     "open_settings": "comma",
@@ -915,6 +954,13 @@ def issue_sort_key(i: dict, sort_by: str = "recent"):
     if sort_by == "priority":
         return (priority_rank(i.get("priority")), recency)
     return (recency,)
+
+
+def hide_state(issue: dict, hidden: set[str]) -> bool:
+    """Whether an issue's status is one the user chose to hide. Statuses are
+    matched by name, case-insensitively: workflow states are team-scoped, so
+    a name is what lets one choice cover every team's "Duplicate"."""
+    return ((issue.get("state") or {}).get("name") or "").lower() in hidden
 
 
 def initiative_sort_key(init: dict):
@@ -1160,26 +1206,158 @@ class Splitter(Static):
                 save_layout(reset=self._target)
 
 
-class PickerModal(ModalScreen):
-    BINDINGS = [Binding("escape", "cancel", show=False)]
+# list modals grow to fit their longest row: box border + padding, the
+# option's own padding, and room for the scrollbar
+PICKER_MIN_WIDTH = 44
+LABELS_MIN_WIDTH = 46
+LIST_CHROME = 8
 
-    def __init__(self, title: str, options: list[Option]) -> None:
+
+def hanging(row):
+    """A list row that wraps under its label, not under its icon: a Text
+    starting with one icon glyph and a space becomes a two-column grid.
+    Rows set to no_wrap (they truncate with …) and anything else pass
+    through unchanged."""
+    if not isinstance(row, Text) or row.no_wrap:
+        return row
+    plain = row.plain
+    if len(plain) < 3 or plain[1] != " " or plain[0].isascii():
+        return row
+    icon, label = row.divide([2])
+    grid = Table.grid()
+    grid.add_column(width=cell_len(icon.plain), no_wrap=True)
+    grid.add_column(ratio=1)
+    grid.add_row(icon, label)
+    return grid
+
+
+def fit_width(rows, minimum: int, chrome: int) -> int:
+    """A modal width (cells) that fits the longest row on one line, never
+    narrower than `minimum`. `chrome` covers borders, padding and the
+    scrollbar; the CSS max-width caps it on narrow screens."""
+    longest = max(
+        (cell_len(r.plain) for r in rows if isinstance(r, Text)), default=0
+    )
+    return max(minimum, longest + chrome)
+
+
+class PickerSearch(Input):
+    """The picker's `/` filter. Arrows and enter drive the list below while
+    the cursor stays here; esc clears the filter rather than closing."""
+
+    BINDINGS = [
+        Binding("escape", "clear_search", show=False),
+        Binding("down", "screen.move(1)", show=False),
+        Binding("up", "screen.move(-1)", show=False),
+    ]
+
+    def action_clear_search(self) -> None:
+        self.screen.close_search()
+
+
+class PickerModal(ModalScreen):
+    """A list to pick one option from. `/` opens a filter; options whose ids
+    are in `pinned` stay visible while it's narrowing (e.g. "all projects"),
+    and `match_text` overrides the text an option is matched on (by default
+    its visible label)."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", show=False),
+        Binding("slash", "search", show=False),
+        # screen bindings beat the app's ctrl+p (command palette)
+        Binding("ctrl+n", "move(1)", show=False),
+        Binding("ctrl+p", "move(-1)", show=False),
+    ]
+
+    def __init__(
+        self,
+        title: str,
+        options: list[Option],
+        pinned: Iterable[str] = (),
+        match_text: dict[str, str] | None = None,
+    ) -> None:
         super().__init__()
         self._title = title
         self._options = options
+        self._pinned = set(pinned)
+        self._match_text = match_text or {}
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker-box"):
             yield Static(self._title, id="picker-title")
-            yield NavList(*self._options, id="picker-list")
+            yield PickerSearch(placeholder="filter…", id="picker-search")
+            yield NavList(*map(self._shown, self._options), id="picker-list")
 
     def on_mount(self) -> None:
-        pop_in(self.query_one("#picker-box"))
+        box = self.query_one("#picker-box")
+        box.styles.width = fit_width(
+            (o.prompt for o in self._options), PICKER_MIN_WIDTH, LIST_CHROME
+        )
+        pop_in(box)
         self.query_one("#picker-list").focus()
+
+    @staticmethod
+    def _shown(option: Option) -> Option:
+        """The on-screen copy of an option. The original keeps its plain
+        Text prompt, which the / filter matches on."""
+        return Option(hanging(option.prompt), id=option.id, disabled=option.disabled)
+
+    def _text_for(self, option: Option) -> str:
+        if option.id in self._match_text:
+            return self._match_text[option.id]
+        prompt = option.prompt
+        return prompt.plain if isinstance(prompt, Text) else str(prompt)
+
+    def visible_options(self, query: str) -> list[Option]:
+        query = query.strip().lower()
+        if not query:
+            return list(self._options)
+        return [
+            o for o in self._options
+            if o.id in self._pinned or query in self._text_for(o).lower()
+        ]
+
+    @on(Input.Changed, "#picker-search")
+    def _filter(self, event: Input.Changed) -> None:
+        shown = self.visible_options(event.value)
+        ol = self.query_one("#picker-list", NavList)
+        ol.clear_options()
+        ol.add_options(map(self._shown, shown))
+        # land on the first real match, not a pinned row above it
+        first = next(
+            (n for n, o in enumerate(shown)
+             if not o.disabled and (o.id not in self._pinned or not event.value.strip())),
+            next((n for n, o in enumerate(shown) if not o.disabled), None),
+        )
+        ol.highlighted = first
+
+    @on(Input.Submitted, "#picker-search")
+    def _submit(self) -> None:
+        ol = self.query_one("#picker-list", NavList)
+        if ol.highlighted is not None:
+            self.dismiss(ol.get_option_at_index(ol.highlighted).id)
 
     @on(OptionList.OptionSelected)
     def _selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option.id)
+
+    def action_search(self) -> None:
+        search = self.query_one("#picker-search", PickerSearch)
+        search.add_class("visible")
+        search.focus()
+
+    def close_search(self) -> None:
+        search = self.query_one("#picker-search", PickerSearch)
+        search.value = ""  # fires Changed, which restores the full list
+        search.remove_class("visible")
+        self.query_one("#picker-list").focus()
+
+    def action_move(self, step: int) -> None:
+        ol = self.query_one("#picker-list", NavList)
+        if step > 0:
+            ol.action_cursor_down()
+        else:
+            ol.action_cursor_up()
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -1515,7 +1693,13 @@ class LabelsModal(ModalScreen):
                 yield Button("\uf00c apply", variant="primary", id="labels-apply")
 
     def on_mount(self) -> None:
-        pop_in(self.query_one("#labels-box"))
+        box = self.query_one("#labels-box")
+        box.styles.width = fit_width(
+            (Text(f"\uf00c  \u25cf {lb['name']}") for lb in self._labels),
+            LABELS_MIN_WIDTH,
+            LIST_CHROME,
+        )
+        pop_in(box)
         self._build()
         self.query_one("#labels-list").focus()
 
@@ -1628,6 +1812,16 @@ class SettingsModal(ModalScreen):
         row.append("● " if mine else "○ ", style=C_GREEN if mine else C_DIM)
         row.append("mine only", style=C_TEXT if mine else C_SUB)
         opts.append(Option(row, id="pref:mine"))
+        hidden = getattr(app, "_hidden_states", set())
+        hide_on = bool(hidden) and getattr(app, "_hide_on", True)
+        row = Text("   ")
+        row.append("● " if hide_on else "○ ", style=C_GREEN if hide_on else C_DIM)
+        row.append("hide statuses", style=C_TEXT if hide_on else C_SUB)
+        if hidden:
+            # a count, not the names: a list of names wraps the modal
+            row.append(f"  {len(hidden)}", style=C_DIM)
+        opts.append(Option(row, id="pref:hide"))
+        opts.append(Option(Text("    choose hidden statuses…", style=C_SUB), id="pref:hide-pick"))
         opts.append(Option(Text(" "), disabled=True))
         opts.append(Option(Text(" maintenance", style=f"bold {C_SUB}"), disabled=True))
         opts.append(Option(Text("    clear cache", style=C_SUB), id="cache:clear"))
@@ -1640,6 +1834,13 @@ class SettingsModal(ModalScreen):
         oid = event.option.id or ""
         if oid == "pref:mine":
             app.action_toggle_mine()
+        elif oid == "pref:hide":
+            app.action_toggle_hidden()
+        elif oid == "pref:hide-pick":
+            # the app opens the picker once settings is gone: a screen pushed
+            # from here would report its result back to this closing modal
+            self.dismiss("pick-hidden")
+            return
         elif oid == "cache:clear":
             count = clear_cache()
             app.notify(f" cleared {count} cached file(s)")
@@ -1647,6 +1848,24 @@ class SettingsModal(ModalScreen):
 
     def action_close_modal(self) -> None:
         self.dismiss(None)
+
+
+def help_body(sections: list[tuple[str, list[tuple[str, str]]]]) -> Group:
+    """The cheatsheet as one key/description grid per section. Every grid
+    shares the key column's width, and a long description wraps within its
+    own column instead of back under the keys."""
+    key_w = max(cell_len(k) for _, rows in sections for k, _ in rows)
+    parts = []
+    for n, (section, rows) in enumerate(sections):
+        heading = Text(f" {section}", style=f"bold {C_DIM}")
+        parts.append(Text("\n").append_text(heading) if n else heading)
+        grid = Table.grid(padding=(0, 3, 0, 0))
+        grid.add_column(width=key_w + 3, no_wrap=True)  # 3 = indent
+        grid.add_column(ratio=1)
+        for key, desc in rows:
+            grid.add_row(Text(f"   {key}", style=C_BLUE), Text(desc, style=C_SUB))
+        parts.append(grid)
+    return Group(*parts)
 
 
 class HelpModal(ModalScreen):
@@ -1673,17 +1892,7 @@ class HelpModal(ModalScreen):
         title.append("keys", style=f"bold {C_TEXT}")
         self.query_one("#help-title", Static).update(title)
         sections = help_sections(merged_keybinds(), SCRIPTS)
-        key_w = max(len(k) for _, rows in sections for k, _ in rows) + 3
-        body = Text()
-        for section, rows in sections:
-            if body:
-                body.append("\n")
-            body.append(f" {section}\n", style=f"bold {C_DIM}")
-            for key, desc in rows:
-                body.append(f"   {key.ljust(key_w)}", style=C_BLUE)
-                body.append(f"{desc}\n", style=C_SUB)
-        body.rstrip()
-        self.query_one("#help-body", Static).update(body)
+        self.query_one("#help-body", Static).update(help_body(sections))
         self.query_one("#help-foot", Static).update(
             Text("? · esc · q to close", style=C_VFAINT)
         )
@@ -1738,6 +1947,45 @@ class WelcomeModal(ModalScreen):
         app.call_later(app.action_help)
 
 
+def native_copy_command() -> list[str] | None:
+    """The local clipboard tool, or None over SSH (the remote's clipboard
+    isn't the user's) or when there isn't one. Used alongside OSC 52, which
+    terminals and tmux (set-clipboard external, its default) often ignore."""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return None
+    if sys.platform == "darwin":
+        candidates = [["pbcopy"]]
+    else:
+        candidates = []
+        if os.environ.get("WAYLAND_DISPLAY"):
+            candidates.append(["wl-copy"])
+        if os.environ.get("DISPLAY"):
+            candidates += [["xclip", "-selection", "clipboard"],
+                           ["xsel", "--clipboard", "--input"]]
+    for cmd in candidates:
+        if shutil.which(cmd[0]):
+            return cmd
+    return None
+
+
+def copy_natively(text: str) -> bool:
+    """Put `text` on the local clipboard with the platform's tool. False when
+    there's no tool or it failed; OSC 52 is still sent either way."""
+    cmd = native_copy_command()
+    if cmd is None:
+        return False
+    try:
+        # wl-copy / xclip fork to keep owning the selection; DEVNULL so they
+        # don't hold a pipe open and block us
+        result = subprocess.run(
+            cmd, input=text.encode(), timeout=2,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 def hint_markup() -> str:
     return (
         f"[@click=app.change_status][{C_BLUE}]s[/] [{C_DIM}]status[/][/]  "
@@ -1752,6 +2000,13 @@ def hint_markup() -> str:
 
 class LTUI(App):
     TITLE = "ltui"
+
+    def copy_to_clipboard(self, text: str) -> None:
+        """OSC 52 (Textual's way, and the only one that reaches the user's
+        clipboard over SSH), plus the local clipboard tool when there is
+        one, since tmux and some terminals drop OSC 52 from applications."""
+        super().copy_to_clipboard(text)
+        copy_natively(text)
 
     BINDINGS = build_bindings()
 
@@ -1829,11 +2084,17 @@ class LTUI(App):
 
     PickerModal {{ align: center middle; background: $ltui-overlay; }}
     #picker-box {{
-        width: 44; height: auto; max-height: 80%;
+        width: 44; max-width: 80%; height: auto; max-height: 80%;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 1;
     }}
     #picker-title {{ padding: 0 1 1 1; color: {C_SUB}; text-style: bold; }}
     #picker-list {{ height: auto; max-height: 14; }}
+    #picker-search {{
+        display: none; height: 3; margin: 0 0 1 0;
+        border: round $ltui-border; background: transparent;
+    }}
+    #picker-search.visible {{ display: block; }}
+    #picker-search:focus {{ border: round $ltui-border-focus; }}
 
     DueDateModal {{ align: center middle; background: $ltui-overlay; }}
     #duedate-box {{
@@ -1855,7 +2116,7 @@ class LTUI(App):
     CommentModal {{ align: center middle; background: $ltui-overlay; }}
     LabelsModal {{ align: center middle; background: $ltui-overlay; }}
     #labels-box {{
-        width: 46; height: auto; max-height: 80%;
+        width: 46; max-width: 80%; height: auto; max-height: 80%;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 1;
     }}
     #labels-title {{ padding: 0 1 1 1; color: {C_SUB}; text-style: bold; }}
@@ -1866,7 +2127,7 @@ class LTUI(App):
 
     ProjectNameModal {{ align: center middle; background: $ltui-overlay; }}
     #projname-box {{
-        width: 52; height: auto;
+        width: 52; max-width: 90%; height: auto;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 2;
     }}
     #projname-title {{ padding: 0 0 1 0; }}
@@ -1875,7 +2136,7 @@ class LTUI(App):
     #projname-hint {{ padding: 1 0 0 0; }}
 
     #comment-box {{
-        width: 72; height: 20;
+        width: 72; max-width: 90%; height: 20;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 2;
     }}
     #comment-title {{ color: {C_SUB}; text-style: bold; padding: 0 0 1 0; }}
@@ -1887,7 +2148,7 @@ class LTUI(App):
 
     NewTicketModal {{ align: center middle; background: $ltui-overlay; }}
     #ticket-box {{
-        width: 72; height: 24;
+        width: 72; max-width: 90%; height: 24;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 2;
     }}
     #ticket-heading {{ color: {C_SUB}; text-style: bold; padding: 0 0 1 0; }}
@@ -1901,7 +2162,7 @@ class LTUI(App):
 
     OnboardModal {{ align: center middle; background: $ltui-overlay; }}
     #onboard-box {{
-        width: 62; height: auto;
+        width: 62; max-width: 90%; height: auto;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 2;
     }}
     #onboard-title {{ padding: 0 0 1 0; }}
@@ -1915,7 +2176,7 @@ class LTUI(App):
 
     ThemeModal {{ align: center middle; background: $ltui-overlay; }}
     #theme-box {{
-        width: 40; height: auto; max-height: 85%;
+        width: 40; max-width: 90%; height: auto; max-height: 85%;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 1;
     }}
     #theme-title {{ padding: 0 1 1 1; color: {C_SUB}; text-style: bold; }}
@@ -1923,7 +2184,7 @@ class LTUI(App):
 
     SettingsModal {{ align: center middle; background: $ltui-overlay; }}
     #settings-box {{
-        width: 42; height: auto; max-height: 85%;
+        width: 42; max-width: 90%; height: auto; max-height: 85%;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 1;
     }}
     #settings-profile {{ padding: 0 1 1 1; }}
@@ -1932,7 +2193,7 @@ class LTUI(App):
 
     HelpModal {{ align: center middle; background: $ltui-overlay; }}
     #help-box {{
-        width: 64; height: auto; max-height: 90%;
+        width: 84; max-width: 90%; height: auto; max-height: 90%;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 2;
     }}
     #help-title {{ padding: 0 1 1 1; }}
@@ -1942,7 +2203,7 @@ class LTUI(App):
 
     WelcomeModal {{ align: center middle; background: $ltui-overlay; }}
     #welcome-box {{
-        width: 56; height: auto;
+        width: 56; max-width: 90%; height: auto;
         background: $ltui-modal-bg; border: round $ltui-border-focus; padding: 1 2;
     }}
     #welcome-title {{ padding: 0 0 1 0; }}
@@ -1973,6 +2234,13 @@ class LTUI(App):
         self._sort_by = load_state().get("sort_by", "recent")
         if self._sort_by not in SORT_MODES:
             self._sort_by = "recent"
+        saved = load_state()
+        # lower-cased status names; _hide_on lets h show them again without
+        # forgetting the choice
+        self._hidden_states: set[str] = {
+            n.lower() for n in saved.get("hidden_states", []) if isinstance(n, str)
+        }
+        self._hide_on: bool = saved.get("hide_states", True) is not False
         self._filter = ""
         self._project_filter: str | None = None  # project id, "" = no-project
         self._detail_issue: dict | None = None
@@ -2247,6 +2515,8 @@ class LTUI(App):
         data["theme"] = self.theme
         data["group_by"] = self._group_by
         data["sort_by"] = self._sort_by
+        data["hidden_states"] = sorted(self._hidden_states)
+        data["hide_states"] = self._hide_on
         save_state(data)
 
     @property
@@ -2731,6 +3001,11 @@ class LTUI(App):
         width = max(ol.content_size.width - 2, 40)
         flt = self._filter.lower()
         issues = self._issues
+        hidden_count = 0
+        if self._hide_on and self._hidden_states:
+            kept = [i for i in issues if not hide_state(i, self._hidden_states)]
+            hidden_count = len(issues) - len(kept)
+            issues = kept
         if self._mine and self._viewer_id:
             issues = [
                 i
@@ -2871,8 +3146,15 @@ class LTUI(App):
             f" \uf0ca {self._group_by} \u00b7" if self._group_by != "status" else ""
         )
         sort_tag = " \uf160 priority \u00b7" if self._sort_by == "priority" else ""
+        # say when tickets are being held back, and when the hiding is paused
+        hide_tag = ""
+        if self._hidden_states:
+            hide_tag = (
+                f" \uf070 {hidden_count} hidden \u00b7" if self._hide_on
+                else " \uf06e showing hidden \u00b7"
+            )
         self.query_one("#centre").border_subtitle = (
-            f"{mine_tag}{proj_tag}{group_tag}{sort_tag} {len(issues)} issues "
+            f"{mine_tag}{proj_tag}{group_tag}{sort_tag}{hide_tag} {len(issues)} issues "
         )
         if keep and keep in self._opt_index:
             ol.highlighted = self._opt_index[keep]
@@ -3175,7 +3457,12 @@ class LTUI(App):
     def action_open_settings(self) -> None:
         if isinstance(self.screen, SettingsModal):
             return
-        self.push_screen(SettingsModal())
+
+        def done(result: str | None) -> None:
+            if result == "pick-hidden":
+                self.action_pick_hidden_states()
+
+        self.push_screen(SettingsModal(), done)
 
     def action_help(self) -> None:
         if isinstance(self.screen, HelpModal):
@@ -3240,7 +3527,15 @@ class LTUI(App):
                 self._project_filter = choice.removeprefix("proj:")
             self.render_issues()
 
-        self.push_screen(PickerModal("filter by project", opts), done)
+        self.push_screen(
+            PickerModal(
+                "filter by project",
+                opts,
+                pinned={"all:", "proj:"},  # "proj:" is the no-project row
+                match_text={f"proj:{pid}": p["name"] for pid, p in projects.items()},
+            ),
+            done,
+        )
 
     def action_next_group(self) -> None:
         self._jump_group(forward=True)
@@ -3305,11 +3600,79 @@ class LTUI(App):
         self.render_issues()
         self.notify(f"\uf160 sorting by {self._sort_by}")
 
+    def action_toggle_hidden(self) -> None:
+        if not self._hidden_states:
+            self.notify("no statuses hidden yet \u2014 press H to pick some")
+            return
+        self._hide_on = not self._hide_on
+        self._save_state()
+        self.render_issues()
+        self.notify(
+            "\uf070 hiding statuses" if self._hide_on else "\uf06e showing hidden statuses"
+        )
+
+    def action_pick_hidden_states(self) -> None:
+        # one row per status name on this board, in board order; names hidden
+        # elsewhere but absent here are kept through the edit untouched
+        seen: dict[str, dict] = {}
+        for st in sorted(self._states or [], key=state_sort_key):
+            key = (st.get("name") or "").lower()
+            if key and key not in seen:
+                seen[key] = {"id": key, "name": st["name"], "color": st.get("color")}
+        if not seen:
+            self.notify("no statuses loaded yet", severity="warning")
+            return
+        elsewhere = self._hidden_states - seen.keys()
+
+        def done(sel: list[str] | None) -> None:
+            if sel is None:
+                return
+            self._hidden_states = set(sel) | elsewhere
+            # choosing what to hide means wanting it hidden
+            self._hide_on = True
+            self._save_state()
+            self.render_issues()
+            n = len(self._hidden_states)
+            self.notify(f"\uf070 hiding {n} status{'es' if n != 1 else ''}")
+
+        self.push_screen(
+            LabelsModal(
+                "hide statuses",
+                list(seen.values()),
+                self._hidden_states & seen.keys(),
+            ),
+            done,
+        )
+
     def action_toggle_mine(self) -> None:
         self._mine = not self._mine
         self._save_state()
         self._update_profile()
         self.render_issues()
+
+    def action_clear_filters(self) -> None:
+        """Turn off every filter at once (project, mine only, the / text) so
+        the whole board is back, and say which ones were on."""
+        cleared = []
+        if self._project_filter is not None:
+            self._project_filter = None
+            cleared.append("project")
+        if self._mine:
+            self._mine = False
+            self._save_state()
+            self._update_profile()
+            cleared.append("mine only")
+        f = self.query_one("#filter", FilterInput)
+        if self._filter or f.value:
+            cleared.append(f"text \u201c{self._filter or f.value}\u201d")
+        if f.has_class("visible"):
+            f.action_dismiss_filter()  # empties it; Changed resets _filter
+        self._filter = ""
+        if not cleared:
+            self.notify("no filters on")
+            return
+        self.render_issues()
+        self.notify(f"\uf0b0 cleared: {', '.join(cleared)}", markup=False)
 
     def action_filter(self) -> None:
         f = self.query_one("#filter", FilterInput)
@@ -3438,7 +3801,7 @@ class LTUI(App):
             row.append("  \uf00c", style=C_GREEN)
         opts.append(Option(row, id="none:"))
         for p in projects:
-            row = Text(no_wrap=True, overflow="ellipsis")
+            row = Text()
             row.append("\uf07b ", style=p.get("color") or C_DIM)
             row.append(p["name"], style=C_TEXT)
             if p["id"] == current:
@@ -3462,7 +3825,12 @@ class LTUI(App):
                     self.apply_project(issue, pid)
 
         self.push_screen(
-            PickerModal(f"move {issue['identifier']} to\u2026", opts), done
+            PickerModal(
+                f"move {issue['identifier']} to\u2026",
+                opts,
+                pinned={"new:", "none:"},
+            ),
+            done,
         )
 
     @work(group="mutate")
@@ -3684,7 +4052,10 @@ class LTUI(App):
         if not issue:
             self.notify(" no ticket highlighted", severity="warning")
             return
-        self._launch_script(SCRIPTS[index], issue, SCRIPTS[index]["name"])
+        script = SCRIPTS[index]
+        self._launch_script(
+            script, issue, script["name"], script["message"], script["done_message"]
+        )
 
     def get_system_commands(self, screen):
         yield from super().get_system_commands(screen)
@@ -3701,9 +4072,17 @@ class LTUI(App):
                 partial(self.action_run_custom_script, index),
             )
 
-    def _launch_script(self, cfg: dict, issue: dict, label: str) -> None:
+    def _launch_script(
+        self, cfg: dict, issue: dict, label: str, message: str = "",
+        done_message: str = "",
+    ) -> None:
         """Launch a coding-tools-style {path, args, env} script, detached,
-        against `issue` with the LINEAR_* env contract."""
+        against `issue` with the LINEAR_* env contract.
+
+        Toasts `message` (placeholders filled in) on launch, or a generic
+        "launched" line without one. When the script exits 0, `done_message`
+        (if any) is toasted with {{stdout}} filled in from its output; if it
+        exits non-zero, an error toast shows the tail of its stderr."""
         path = Path(str(cfg["path"])).expanduser()
 
         title = issue.get("title") or ""
@@ -3759,19 +4138,78 @@ class LTUI(App):
         inherited = {k: v for k, v in os.environ.items() if not k.startswith("LINEAR_")}
 
         argv = [str(path), *(interp(str(a)) for a in (cfg.get("args") or []))]
+        # stderr goes to an anonymous temp file rather than a pipe: a script
+        # that leaves something running (a tmux server, a `cmd &`) hands it
+        # the descriptor, and a pipe would then never reach EOF
+        err = tempfile.TemporaryFile()
+        # stdout is only worth keeping when a done_message wants it
+        out = tempfile.TemporaryFile() if done_message else None
         try:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 argv,
                 env={**inherited, **exported, "LINEAR_TOOL_COMMAND": "ltui"},
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=out if out is not None else subprocess.DEVNULL,
+                stderr=err,
                 start_new_session=True,  # never fight the TUI for the tty
             )
         except Exception as e:
+            err.close()
+            if out is not None:
+                out.close()
             self.notify(f" {escape(label)} failed: {e}", severity="error")
             return
-        self.notify(f" {escape(label)} launched for {issue['identifier']}")
+        if message:
+            self.notify(interp(message), markup=False)
+        else:
+            self.notify(f" {escape(label)} launched for {issue['identifier']}")
+
+        def render_done(stdout: str) -> str:
+            # one pass over the template, as with args: placeholder-looking
+            # text in the ticket or the output stays literal
+            values = {**tmpl, "stdout": stdout}
+            return PLACEHOLDER.sub(lambda m: values.get(m[1], m[0]), done_message).strip()
+
+        self._watch_script(proc, err, out, label, render_done if done_message else None)
+
+    def _watch_script(self, proc: subprocess.Popen, err, out, label: str, render_done) -> None:
+        """Wait for a launched script on a daemon thread — so a long-running
+        one never holds up quitting — then toast its done_message (with its
+        stdout) on success, or its stderr on failure."""
+
+        def read(f) -> str:
+            f.seek(0)
+            return script_output_text(f.read())
+
+        def wait() -> None:
+            code = proc.wait()
+            try:
+                if code != 0:
+                    report = partial(self._script_failed, label, code, read(err))
+                elif render_done is not None:
+                    text = render_done(read(out)) or f"{label} finished"
+                    report = partial(self.notify, text, markup=False)
+                else:
+                    return
+            finally:
+                err.close()
+                if out is not None:
+                    out.close()
+            try:
+                self.call_from_thread(report)
+            except Exception:
+                pass  # ltui quit while the script was still running
+
+        threading.Thread(target=wait, name=f"script:{label}", daemon=True).start()
+
+    def _script_failed(self, label: str, code: int, detail: str) -> None:
+        self.notify(
+            detail or f"exited with code {code}",
+            title=f"{label} failed",
+            severity="error",
+            timeout=12,
+            markup=False,
+        )
 
     def action_yank(self) -> None:
         issue = self._current_issue()
@@ -3819,8 +4257,9 @@ keys: enter open ticket   n new   s status   p priority   d due date
       a assign   l labels   P project   o browser   y yank   / filter
       x run ~/.linear/coding-tools.json custom script on the ticket
         (more scripts, each with its own key: "scripts" in config.json)
-      m mine only   v group status/project/initiative
+      m mine only   C clear all filters   v group status/project/initiative
       V one project   S sort recent/priority   t theme
+      h show/hide hidden statuses   H choose statuses to hide
       , settings   j/k navigate   g/G top/bottom   r refresh   ? help
       q quit
 
@@ -3830,6 +4269,9 @@ arrows: up/down move · left/right walk the panes teams - issues - detail
 vim:  j/k move   g/G ends   ctrl+d/u half page   ctrl+f/b page
       [ / ] previous / next group   : or ctrl+p command palette
       (inside it: ctrl+n / ctrl+p next / previous)
+
+pickers: / filters the list (project, assignee, status...) as you type;
+         ctrl+n / ctrl+p or arrows move, enter picks, esc clears
 
 mouse: everything clicks; drag the panel dividers to resize,
        double-click a divider to reset"""
